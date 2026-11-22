@@ -16,9 +16,16 @@ All timestamps are in **Pakistan Standard Time (PKT, UTC+5)**.
 After every poll, a notification is posted to your configured ntfy topic, showing:
 
 - repos tracked
-- new runs this poll
+- new runs since the previous tracker poll
 - total runs today
+- total runs since inception across all tracked repositories
 - per-repo breakdown: run count + last run time (PKT)
+
+The poll delta uses the previous `poll-runs.yml` workflow run as its time
+boundary. This avoids counting the first 100 API results from every repository
+as new when GitHub Actions starts on a fresh runner. The inception total comes
+from GitHub's per-repository workflow-run totals, so it does not require
+publishing the detailed private run log.
 
 The topic is set via the **`NTFY_TOPIC`** repository secret (not stored in code).
 

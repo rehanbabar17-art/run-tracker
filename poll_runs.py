@@ -146,11 +146,11 @@ def is_failed(run: dict) -> bool:
 
 # ── fetch workflow runs ───────────────────────────────────────────────────────
 
-def fetch_recent_runs(repo: str) -> list:
+def fetch_recent_runs(repo: str) -> tuple[list, int]:
     data = gh_api(f"repos/{repo}/actions/runs?per_page={PER_PAGE}")
     if not data:
-        return []
-    return [
+        return [], 0
+    runs = [
         {
             "repo": repo,
             "run_id": run["id"],
@@ -164,6 +164,43 @@ def fetch_recent_runs(repo: str) -> list:
         }
         for run in data.get("workflow_runs", [])
     ]
+    return runs, int(data.get("total_count", len(runs)))
+
+
+def previous_poll_time() -> str | None:
+    """Return the start time of the previous tracker workflow run.
+
+    GitHub Actions runners are ephemeral, so the ignored private log cannot be
+    used as the sole source for the per-poll delta. The workflow history is
+    durable and gives us a reliable boundary without publishing run details.
+    """
+    repository = tracker_repo()
+    current_run_id = os.environ.get("GITHUB_RUN_ID")
+    if not repository or not current_run_id:
+        return None
+    data = gh_api(
+        f"repos/{repository}/actions/workflows/poll-runs.yml/runs?per_page=100"
+    )
+    if not data:
+        return None
+    for workflow_run in data.get("workflow_runs", []):
+        if str(workflow_run.get("id")) == current_run_id:
+            continue
+        if workflow_run.get("status") == "completed":
+            return workflow_run.get("run_started_at") or workflow_run.get("created_at")
+    return None
+
+
+def created_after(iso: str, cutoff: str | None) -> bool:
+    """Return whether an ISO timestamp is after the optional poll cutoff."""
+    if not cutoff:
+        return True
+    try:
+        created = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        boundary = datetime.fromisoformat(cutoff.replace("Z", "+00:00"))
+        return created > boundary
+    except (ValueError, TypeError):
+        return iso > cutoff
 
 
 # ── update TODAY.md ──────────────────────────────────────────────────────────
@@ -286,11 +323,15 @@ def main() -> None:
     active_repos = set(repos)
     by_id = {r["run_id"]: r for r in all_existing}
     new_runs = []
+    total_runs_since_inception = 0
     updated = 0
+    poll_cutoff = previous_poll_time()
 
     print(f"Polling {len(repos)} repos...")
     for repo in repos:
-        for run in fetch_recent_runs(repo):
+        fetched_runs, repo_total = fetch_recent_runs(repo)
+        total_runs_since_inception += repo_total
+        for run in fetched_runs:
             rid = run["run_id"]
             if rid in by_id:
                 # Refresh conclusion/status so runs first seen in progress
@@ -302,7 +343,8 @@ def main() -> None:
                     updated += 1
             else:
                 by_id[rid] = run
-                new_runs.append(run)
+                if created_after(run.get("created_at", ""), poll_cutoff):
+                    new_runs.append(run)
 
     print(f"Found {len(new_runs)} new run(s), refreshed {updated} existing.")
     # by_id is keyed by run_id and already contains the new runs, so sorting
@@ -325,6 +367,7 @@ def main() -> None:
         f"Repos tracked: {len(repos)}",
         f"New runs this poll: {len(new_runs)}",
         f"Total runs today: {len(todays)}" + (f" ({total_failed} failed)" if total_failed else ""),
+        f"Total runs since inception: {total_runs_since_inception}",
         "",
         "Per repo:",
     ]
