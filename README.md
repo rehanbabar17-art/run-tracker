@@ -19,6 +19,7 @@ After every poll, a notification is posted to your configured ntfy topic, showin
 - new runs since the previous tracker poll
 - total runs today
 - total runs since inception across all tracked repositories
+- Backblaze B2 upload and download attempts made today
 - per-repo breakdown: run count + last run time (PKT)
 
 The poll delta uses the previous `poll-runs.yml` workflow run as its time
