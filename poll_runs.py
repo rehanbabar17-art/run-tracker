@@ -10,12 +10,15 @@ Environment variables
 NTFY_TOPIC       ntfy topic for notifications (required; set it in the environment)
 """
 
+import base64
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.request
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from pathlib import Path
@@ -29,6 +32,8 @@ TODAY_FILE = PRIVATE_DATA_DIR / "TODAY.md"
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
 PER_PAGE = 100
 NTFY_TIMEOUT = 10
+GITHUB_API_TIMEOUT = 20
+B2_FETCH_WORKERS = 8
 
 FAILED_CONCLUSIONS = {"failure", "timed_out", "cancelled"}
 
@@ -50,7 +55,6 @@ def tracker_repo() -> str:
             ["git", "remote", "get-url", "origin"],
             text=True, stderr=subprocess.DEVNULL,
         ).strip()
-        import re
         m = re.search(r"[:/]([^/]+/[^/]+?)(?:\.git)?$", url)
         return m.group(1) if m else ""
     except Exception:
@@ -97,11 +101,60 @@ def pkt_date(iso: str) -> str:
 
 # ── gh api ────────────────────────────────────────────────────────────────────
 
+_CACHED_TOKEN: str | None = None
+
+
+def resolve_github_token() -> str:
+    """Return the GitHub API token from env or gh CLI."""
+    global _CACHED_TOKEN
+    if _CACHED_TOKEN is not None:
+        return _CACHED_TOKEN
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    if not token:
+        try:
+            res = subprocess.run(
+                ["gh", "auth", "token"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                token = res.stdout.strip()
+        except Exception:
+            pass
+    _CACHED_TOKEN = token
+    return token
+
+
 def gh_api(path: str):
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    env = dict(os.environ)
+    token = resolve_github_token()
     if token:
-        env["GH_TOKEN"] = token
+        url = f"https://api.github.com/{path.lstrip('/')}"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "run-tracker",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=GITHUB_API_TIMEOUT) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", errors="ignore")[:200]
+            except Exception:
+                pass
+            print(f"  error querying {path}: HTTP {e.code} {body}", file=sys.stderr)
+            return None
+        except Exception as e:
+            print(f"  error querying {path}: {e}", file=sys.stderr)
+            return None
+
+    env = dict(os.environ)
     result = subprocess.run(
         ["gh", "api", path],
         capture_output=True,
@@ -144,36 +197,261 @@ def is_failed(run: dict) -> bool:
     return (run.get("conclusion") or run.get("status") or "") in FAILED_CONCLUSIONS
 
 
+# ── Backblaze B2 attempt tracking ─────────────────────────────────────────────
+
+def parse_workflow_b2_steps(yaml_text: str) -> tuple[bool, dict[str, set[str]]]:
+    """Inspect a workflow YAML and classify which steps perform B2 downloads/uploads."""
+    if not re.search(r"B2_KEY_ID|B2_BUCKET|B2_APPLICATION_KEY|backblazeb2|\bb2:", yaml_text, re.I):
+        return False, {}
+
+    step_ops: dict[str, set[str]] = {}
+    lines = yaml_text.splitlines()
+    in_steps = False
+    steps_indent = 0
+    current_step = None
+    steps_list = []
+
+    for line in lines:
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(stripped)
+
+        if re.match(r"^steps\s*:", stripped):
+            in_steps = True
+            steps_indent = indent
+            current_step = None
+            continue
+
+        if in_steps:
+            if indent <= steps_indent and not stripped.startswith("-"):
+                in_steps = False
+                current_step = None
+                continue
+            if stripped.startswith("- ") and indent >= steps_indent:
+                if current_step is None or indent <= current_step["indent"]:
+                    current_step = {"indent": indent, "name": "", "body": [stripped[2:]]}
+                    steps_list.append(current_step)
+                    m = re.match(r"^name\s*:\s*(.+)$", stripped[2:].strip())
+                    if m:
+                        current_step["name"] = m.group(1).strip().strip("'\"")
+                    continue
+            if current_step is not None:
+                current_step["body"].append(stripped)
+                if not current_step["name"]:
+                    m = re.match(r"^name\s*:\s*(.+)$", stripped)
+                    if m:
+                        current_step["name"] = m.group(1).strip().strip("'\"")
+
+    for step in steps_list:
+        name = step["name"]
+        body = "\n".join(step["body"])
+        ops: set[str] = set()
+
+        # Skip local-only cleanup, cache restore, or local history clear steps
+        if re.search(r"B2_COMMAND\s*:\s*clear-history|\bb2:clear-history\b", body, re.I):
+            continue
+        if re.search(r"cleanup|remove temporary|restore legacy cache", name, re.I):
+            continue
+
+        # Explicit download commands
+        if re.search(
+            r"B2_COMMAND\s*:\s*download|\bb2:(download|verify)\b|b2_sync\.\w+\s+download|b2_client\.py\s+download",
+            body,
+            re.I,
+        ):
+            ops.add("download")
+
+        # Explicit upload commands
+        if re.search(
+            r"B2_COMMAND\s*:\s*upload|\bb2:(upload|reset-state|migrate-from-mega)\b|b2_sync\.\w+\s+upload|b2_client\.py\s+upload",
+            body,
+            re.I,
+        ):
+            ops.add("upload")
+
+        if re.search(r"\bb2:move-root-to-folder\b", body, re.I):
+            ops.update({"download", "upload"})
+
+        # Combined app step: step explicitly injects B2 credentials into its own env
+        if not ops and re.search(r"B2_KEY_ID|B2_BUCKET|B2_APPLICATION_KEY", body, re.I):
+            ops.update({"download", "upload"})
+
+        # Fallback: step name explicitly mentions B2 / Backblaze
+        if not ops and re.search(r"\bB2\b|Backblaze", name, re.I):
+            if re.search(r"download|restore|verify|fetch|pull", name, re.I):
+                ops.add("download")
+            if re.search(r"upload|persist|push|save|clear|reset|sync", name, re.I):
+                ops.add("upload")
+
+        if ops and name:
+            step_ops[name] = ops
+
+    return True, step_ops
+
+
+def classify_step_fallback(step_name: str) -> set[str]:
+    """Fallback classifier by step name alone if workflow YAML could not be fetched."""
+    if not re.search(r"\bB2\b|Backblaze", step_name, re.I):
+        return set()
+    if re.search(r"cleanup|remove temporary|restore legacy cache|install b2", step_name, re.I):
+        return set()
+    ops: set[str] = set()
+    if re.search(r"download|restore|verify|fetch|pull", step_name, re.I):
+        ops.add("download")
+    if re.search(r"upload|persist|push|save|clear|reset", step_name, re.I):
+        ops.add("upload")
+    return ops
+
+
+def fetch_workflow_b2_map(runs_today: list[dict]) -> dict[tuple[str, str], tuple[bool, dict[str, set[str]]]]:
+    """Fetch and classify each unique (repo, workflow_path) seen in today's runs."""
+    unique_workflows = sorted({
+        (r["repo"], r.get("workflow_path", ""))
+        for r in runs_today
+        if r.get("workflow_path")
+    })
+    results: dict[tuple[str, str], tuple[bool, dict[str, set[str]]]] = {}
+
+    def _load(item: tuple[str, str]):
+        repo, wf_path = item
+        data = gh_api(f"repos/{repo}/contents/{wf_path}")
+        if not data or not data.get("content"):
+            return item, (False, {})
+        try:
+            yaml_text = base64.b64decode(data["content"]).decode("utf-8", errors="ignore")
+        except Exception:
+            return item, (False, {})
+        return item, parse_workflow_b2_steps(yaml_text)
+
+    if not unique_workflows:
+        return results
+
+    with ThreadPoolExecutor(max_workers=B2_FETCH_WORKERS) as pool:
+        for item, parsed in pool.map(_load, unique_workflows):
+            results[item] = parsed
+    return results
+
+
+def count_b2_attempts_today(runs_today: list[dict]) -> dict[str, int]:
+    """Count Backblaze B2 upload and download attempts made across today's runs."""
+    summary = {
+        "downloads": 0,
+        "uploads": 0,
+        "download_failed": 0,
+        "upload_failed": 0,
+    }
+    if not runs_today:
+        return summary
+
+    wf_map = fetch_workflow_b2_map(runs_today)
+    b2_runs = [
+        r for r in runs_today
+        if wf_map.get((r["repo"], r.get("workflow_path", "")), (False, {}))[0]
+    ]
+    if not b2_runs:
+        return summary
+
+    def _inspect_run(run: dict) -> dict[str, int]:
+        counts = {"downloads": 0, "uploads": 0, "download_failed": 0, "upload_failed": 0}
+        repo = run["repo"]
+        run_id = run["run_id"]
+        _, step_ops_map = wf_map.get((repo, run.get("workflow_path", "")), (False, {}))
+        data = gh_api(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")
+        if not data:
+            return counts
+
+        for job in data.get("jobs", []):
+            for step in job.get("steps", []):
+                status = step.get("status") or ""
+                conclusion = step.get("conclusion") or ""
+                # Only count steps that actually ran / started (never skipped or queued)
+                if conclusion == "skipped" or status == "queued":
+                    continue
+                if not step.get("started_at") and status != "in_progress":
+                    continue
+
+                step_name = step.get("name") or ""
+                ops = step_ops_map.get(step_name)
+                if ops is None:
+                    ops = classify_step_fallback(step_name)
+                if not ops:
+                    continue
+
+                step_failed = conclusion in FAILED_CONCLUSIONS
+                if "download" in ops:
+                    counts["downloads"] += 1
+                    if step_failed:
+                        counts["download_failed"] += 1
+                if "upload" in ops:
+                    counts["uploads"] += 1
+                    if step_failed:
+                        counts["upload_failed"] += 1
+        return counts
+
+    with ThreadPoolExecutor(max_workers=B2_FETCH_WORKERS) as pool:
+        futures = [pool.submit(_inspect_run, run) for run in b2_runs]
+        for fut in as_completed(futures):
+            try:
+                c = fut.result()
+                for k in summary:
+                    summary[k] += c[k]
+            except Exception as e:
+                print(f"  error counting B2 attempts: {e}", file=sys.stderr)
+
+    return summary
+
+
+def format_b2_summary(b2_counts: dict[str, int]) -> str:
+    """Format the Backblaze B2 upload/download summary line."""
+    dl = b2_counts.get("downloads", 0)
+    ul = b2_counts.get("uploads", 0)
+    dl_fail = b2_counts.get("download_failed", 0)
+    ul_fail = b2_counts.get("upload_failed", 0)
+
+    ul_part = f"{ul} upload(s)" + (f" ({ul_fail} failed)" if ul_fail else "")
+    dl_part = f"{dl} download(s)" + (f" ({dl_fail} failed)" if dl_fail else "")
+    return f"B2 attempts today: {ul_part}, {dl_part}"
+
+
 # ── fetch workflow runs ───────────────────────────────────────────────────────
 
 def fetch_recent_runs(repo: str) -> tuple[list, int]:
-    data = gh_api(f"repos/{repo}/actions/runs?per_page={PER_PAGE}")
-    if not data:
-        return [], 0
-    runs = [
-        {
-            "repo": repo,
-            "run_id": run["id"],
-            "run_number": run["run_number"],
-            "workflow": run.get("name") or run.get("display_title") or "unknown",
-            "event": run.get("event", ""),
-            "status": run.get("status", ""),
-            "conclusion": run.get("conclusion", ""),
-            "created_at": run.get("created_at", ""),
-            "actor": (run.get("actor") or {}).get("login", ""),
-        }
-        for run in data.get("workflow_runs", [])
-    ]
-    return runs, int(data.get("total_count", len(runs)))
+    today = now_pkt().strftime("%Y-%m-%d")
+    runs: list[dict] = []
+    total_count = 0
+
+    for page in range(1, 4):
+        data = gh_api(f"repos/{repo}/actions/runs?per_page={PER_PAGE}&page={page}")
+        if not data:
+            break
+        if page == 1:
+            total_count = int(data.get("total_count", 0))
+        batch = data.get("workflow_runs", [])
+        if not batch:
+            break
+        for run in batch:
+            runs.append({
+                "repo": repo,
+                "run_id": run["id"],
+                "run_number": run["run_number"],
+                "workflow": run.get("name") or run.get("display_title") or "unknown",
+                "workflow_path": run.get("path") or "",
+                "event": run.get("event", ""),
+                "status": run.get("status", ""),
+                "conclusion": run.get("conclusion", ""),
+                "created_at": run.get("created_at", ""),
+                "actor": (run.get("actor") or {}).get("login", ""),
+            })
+        # Only paginate further if the entire page is still from today (PKT)
+        if len(batch) < PER_PAGE or pkt_date(batch[-1].get("created_at", "")) < today:
+            break
+
+    return runs, total_count or len(runs)
 
 
 def previous_poll_time() -> str | None:
-    """Return the start time of the previous tracker workflow run.
-
-    GitHub Actions runners are ephemeral, so the ignored private log cannot be
-    used as the sole source for the per-poll delta. The workflow history is
-    durable and gives us a reliable boundary without publishing run details.
-    """
+    """Return the start time of the previous tracker workflow run."""
     repository = tracker_repo()
     current_run_id = os.environ.get("GITHUB_RUN_ID")
     if not repository or not current_run_id:
@@ -205,7 +483,7 @@ def created_after(iso: str, cutoff: str | None) -> bool:
 
 # ── update TODAY.md ──────────────────────────────────────────────────────────
 
-def update_today(runs: list, tracked_repos: list) -> None:
+def update_today(runs: list, tracked_repos: list, b2_counts: dict[str, int] | None = None) -> None:
     today = now_pkt().strftime("%Y-%m-%d")
     todays = sorted(
         [r for r in runs if pkt_date(r.get("created_at", "")) == today],
@@ -228,6 +506,10 @@ def update_today(runs: list, tracked_repos: list) -> None:
         f"Date: {today}",
         "",
         f"**Total runs today: {len(todays)}**" + (f" ({total_failed} failed)" if total_failed else ""),
+    ]
+    if b2_counts is not None:
+        lines.append(f"**{format_b2_summary(b2_counts)}**")
+    lines += [
         "",
         "## By repo",
         "",
@@ -334,12 +616,16 @@ def main() -> None:
         for run in fetched_runs:
             rid = run["run_id"]
             if rid in by_id:
-                # Refresh conclusion/status so runs first seen in progress
-                # eventually report their real result (success/failure).
                 stored = by_id[rid]
-                if stored.get("conclusion") != run["conclusion"] or stored.get("status") != run["status"]:
+                if (
+                    stored.get("conclusion") != run["conclusion"]
+                    or stored.get("status") != run["status"]
+                    or (run.get("workflow_path") and not stored.get("workflow_path"))
+                ):
                     stored["conclusion"] = run["conclusion"]
                     stored["status"] = run["status"]
+                    if run.get("workflow_path"):
+                        stored["workflow_path"] = run["workflow_path"]
                     updated += 1
             else:
                 by_id[rid] = run
@@ -347,20 +633,21 @@ def main() -> None:
                     new_runs.append(run)
 
     print(f"Found {len(new_runs)} new run(s), refreshed {updated} existing.")
-    # by_id is keyed by run_id and already contains the new runs, so sorting
-    # its values is the full set; extending with new_runs again would double-
-    # write every new run.
     all_existing = sorted(by_id.values(), key=lambda r: (r.get("created_at") or "", r["repo"]))
     save_log(all_existing)
     existing = [r for r in all_existing if r.get("repo") in active_repos]
-    update_today(existing, repos)
 
-    # ── today summary for ntfy ────────────────────────────────────────────
+    # ── today summary & Backblaze B2 counts ───────────────────────────────
     today = now_pkt().strftime("%Y-%m-%d")
     todays = sorted(
         [r for r in existing if pkt_date(r.get("created_at", "")) == today],
         key=lambda r: r.get("created_at", ""),
     )
+    b2_counts = count_b2_attempts_today(todays)
+    print(format_b2_summary(b2_counts))
+
+    update_today(existing, repos, b2_counts=b2_counts)
+
     total_failed = sum(1 for r in todays if is_failed(r))
 
     lines = [
@@ -368,6 +655,7 @@ def main() -> None:
         f"New runs this poll: {len(new_runs)}",
         f"Total runs today: {len(todays)}" + (f" ({total_failed} failed)" if total_failed else ""),
         f"Total runs since inception: {total_runs_since_inception}",
+        format_b2_summary(b2_counts),
         "",
         "Per repo:",
     ]
@@ -394,9 +682,6 @@ def main() -> None:
 
     # ── failed runs detail (capped: ntfy turns oversized bodies into a
     # file attachment, so only the newest few failures get full links) ────
-    # `todays` is chronological so the run-time report reads naturally, but
-    # the notification should show the newest failures first. This also means
-    # the clipping limit keeps the latest failures instead of the oldest ones.
     failed_todays = sorted(
         (r for r in todays if is_failed(r)),
         key=lambda r: r.get("created_at", ""),
